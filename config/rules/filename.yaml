@@ -13,6 +13,7 @@
 # permissions and limitations under the License.
 
 ---
+Description: Identifies sensitive files by their names and extensions such as private keys (.pem, .key), keystores (.jks, .p12), and password files (.htpasswd)
 Searcharea: filename
 rules:
   - Code: 4001

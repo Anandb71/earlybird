@@ -22,8 +22,9 @@ import (
 
 // Rules is the exported definition of the Rules structure for Earlybird
 type Rules struct {
-	Rules      []Rule `json:"rules"`
-	Searcharea string `json:"Searcharea"`
+	Rules       []Rule `json:"rules"`
+	Searcharea  string `json:"Searcharea"`
+	Description string `json:"Description"`
 }
 
 // Rule Each module config is a set of rules

@@ -66,10 +66,18 @@ type ModuleConfigs struct {
 	Modules map[string]ModuleConfig `json:"modules"`
 }
 
+// ModuleInfo contains metadata about a scanning module
+type ModuleInfo struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Filename    string `json:"filename,omitempty"`
+}
+
 // EarlybirdConfig is the overall scan configs from config file and cli params
 type EarlybirdConfig struct {
 	AvailableModules           []string
 	RuleModulesFilenameMap     map[string]string
+	ModuleDescriptions         map[string]string
 	SearchDir                  string
 	Gitrepo                    string
 	TargetType                 string

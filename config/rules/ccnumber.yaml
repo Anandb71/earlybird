@@ -13,6 +13,7 @@
 # permissions and limitations under the License.
 
 ---
+Description: Detects credit card numbers including American Express, Visa, Mastercard, and Discover cards using pattern matching and Luhn validation
 Searcharea: body
 rules:
   - Code: 2001

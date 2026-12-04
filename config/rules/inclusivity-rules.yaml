@@ -13,6 +13,7 @@
 # permissions and limitations under the License.
 
 ---
+Description: Detects potentially non-inclusive or insensitive language in code and documentation to promote inclusive development practices
 Searcharea: body
 rules:
   - Code: 20001

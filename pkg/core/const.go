@@ -77,4 +77,5 @@ var (
 	ptrModuleConfigFile           = flag.String("module-config-file", "", "Path to file with per module config settings")
 	ptrDisableHttpKeepAlives      = flag.Bool("disable-keep-alives", false, "To disable keep-alives when running as http Server. By default, keep-alives are always enabled")
 	ptrVersion                    = flag.Bool("version", false, "Display version information and exit")
+	ptrListModules                = flag.Bool("list-available-modules", false, "List all available scanning modules with their descriptions and exit")
 )
