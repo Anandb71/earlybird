@@ -13,6 +13,7 @@
 # permissions and limitations under the License.
 
 ---
+Description: Scans file content for sensitive data including API keys, tokens, passwords, cryptographic keys, database connection strings, and other secrets
 Searcharea: body
 rules:
   - Code: 3009

@@ -19,6 +19,7 @@ package core
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
@@ -151,6 +152,7 @@ func (eb *EarlybirdCfg) GetRuleModulesMap() (err error) {
 	rulesPath := filepath.Join(eb.Config.ConfigDir, "rules")
 
 	eb.Config.RuleModulesFilenameMap = make(map[string]string)
+	eb.Config.ModuleDescriptions = make(map[string]string)
 
 	err = filepath.Walk(rulesPath, func(path string, info os.FileInfo, err error) error {
 		if info.IsDir() {
@@ -162,9 +164,84 @@ func (eb *EarlybirdCfg) GetRuleModulesMap() (err error) {
 		eb.Config.RuleModulesFilenameMap[moduleName] = info.Name()
 		eb.Config.AvailableModules = append(eb.Config.AvailableModules, moduleName)
 
+		// Read module description from the file
+		var rules scan.Rules
+		moduleErr := cfgreader.LoadConfig(&rules, path)
+		if moduleErr == nil && rules.Description != "" {
+			eb.Config.ModuleDescriptions[moduleName] = rules.Description
+		}
+
 		return nil
 	})
 	return err
+}
+
+// DisplayAvailableModules displays all available scanning modules with their descriptions
+func (eb *EarlybirdCfg) DisplayAvailableModules() {
+	outputFormat := *ptrOutputFormat
+	
+	var modules []cfgreader.ModuleInfo
+	for _, moduleName := range eb.Config.AvailableModules {
+		module := cfgreader.ModuleInfo{
+			Name:        moduleName,
+			Description: eb.Config.ModuleDescriptions[moduleName],
+			Filename:    eb.Config.RuleModulesFilenameMap[moduleName],
+		}
+		modules = append(modules, module)
+	}
+
+	switch strings.ToLower(outputFormat) {
+	case "json":
+		eb.displayModulesJSON(modules)
+	case "csv":
+		eb.displayModulesCSV(modules)
+	default:
+		eb.displayModulesConsole(modules)
+	}
+}
+
+// displayModulesConsole outputs modules in console format
+func (eb *EarlybirdCfg) displayModulesConsole(modules []cfgreader.ModuleInfo) {
+	fmt.Println("Available Earlybird Scanning Modules:")
+	fmt.Println(strings.Repeat("=", 80))
+	for _, module := range modules {
+		fmt.Printf("\nModule: %s\n", module.Name)
+		if module.Description != "" {
+			fmt.Printf("Description: %s\n", module.Description)
+		} else {
+			fmt.Printf("Description: No description available\n")
+		}
+	}
+	fmt.Println()
+}
+
+// displayModulesJSON outputs modules in JSON format
+func (eb *EarlybirdCfg) displayModulesJSON(modules []cfgreader.ModuleInfo) {
+	output := struct {
+		Modules []cfgreader.ModuleInfo `json:"modules"`
+	}{
+		Modules: modules,
+	}
+	
+	jsonData, err := json.MarshalIndent(output, "", "  ")
+	if err != nil {
+		log.Fatal("Error marshaling modules to JSON:", err)
+	}
+	fmt.Println(string(jsonData))
+}
+
+// displayModulesCSV outputs modules in CSV format
+func (eb *EarlybirdCfg) displayModulesCSV(modules []cfgreader.ModuleInfo) {
+	fmt.Println("name,description")
+	for _, module := range modules {
+		description := module.Description
+		if description == "" {
+			description = "No description available"
+		}
+		// Escape quotes in CSV
+		description = strings.ReplaceAll(description, "\"", "\"\"")
+		fmt.Printf("\"%s\",\"%s\"\n", module.Name, description)
+	}
 }
 
 // ConfigInit loads in the earlybird configuration and CLI flags
@@ -192,6 +269,12 @@ func (eb *EarlybirdCfg) ConfigInit() {
 	err = eb.GetRuleModulesMap()
 	if err != nil {
 		log.Fatal("error getting rule modules", err)
+	}
+
+	// If list-available-modules flag is set, display modules and exit
+	if *ptrListModules {
+		eb.DisplayAvailableModules()
+		os.Exit(0)
 	}
 
 	//Assign CLI arguments to our global configuration
