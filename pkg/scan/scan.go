@@ -299,6 +299,11 @@ func scanLine(line Line, fileLines []Line, cfg *cfgReader.EarlybirdConfig) (isHi
 // Take a filename and run through the rules, looking for a hit
 func scanName(file File, rules []Rule, cfg *cfgReader.EarlybirdConfig) (isHit bool, hit Hit) {
 	if file.Path == "buffer" {
+		// An empty upload has no Raw and no Lines. Mark its content as empty so the
+		// postprocessing below does not fall back to reading the uploaded filename from disk.
+		if file.Raw == nil && len(file.Lines) == 0 {
+			file.Raw = []byte{}
+		}
 		file.Path = file.Name
 	}
 	for _, rule := range rules {
@@ -530,17 +535,16 @@ func filenameScanContent(file File) []byte {
 		return file.Raw
 	}
 	if len(file.Lines) > 0 {
+		// Git commit stream input stores the diff, so rebuild the new side of the file
+		// from the added lines and the unchanged context lines. Context matters because
+		// a key rotation keeps the PEM BEGIN/END delimiters as context while only the
+		// base64 body is replaced.
+		if file.Name == "buffer" {
+			return gitDiffNewContent(file.Lines)
+		}
 		var buf bytes.Buffer
 		for _, line := range file.Lines {
-			value := line.LineValue
-			// Git commit stream input stores the diff, so only added lines are part of the new file.
-			if file.Name == "buffer" {
-				if !strings.HasPrefix(value, "+") {
-					continue
-				}
-				value = value[1:]
-			}
-			buf.WriteString(value)
+			buf.WriteString(line.LineValue)
 			buf.WriteByte('\n')
 		}
 		return buf.Bytes()
@@ -550,6 +554,39 @@ func filenameScanContent(file File) []byte {
 	}
 	fileBytes, _ := os.ReadFile(file.Name)
 	return fileBytes
+}
+
+// gitDiffNewContent rebuilds the new side of a file from the lines of its unified diff.
+// Only lines inside hunks are used: added lines and context lines belong to the new file,
+// removed lines and "\ No newline at end of file" markers do not. Diffs only carry the
+// lines around each change, so the result can be a partial view of the file.
+func gitDiffNewContent(lines []Line) []byte {
+	var buf bytes.Buffer
+	inHunk := false
+	for _, line := range lines {
+		value := line.LineValue
+		if strings.HasPrefix(value, "@@") {
+			inHunk = true
+			continue
+		}
+		if !inHunk {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(value, "+"), strings.HasPrefix(value, " "):
+			buf.WriteString(value[1:])
+			buf.WriteByte('\n')
+		case strings.HasPrefix(value, "-"), strings.HasPrefix(value, "\\"):
+			// Removed line or no newline marker, not part of the new file.
+		case value == "":
+			// An empty context line can lose its leading space.
+			buf.WriteByte('\n')
+		default:
+			// Anything else ends the hunk, for example the header of the next diff.
+			inHunk = false
+		}
+	}
+	return buf.Bytes()
 }
 
 // filePostProcess Check the raw byte content and specific to filename scanner.

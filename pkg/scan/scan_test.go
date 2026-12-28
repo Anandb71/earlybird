@@ -21,6 +21,7 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/sha1"
+	"encoding/base64"
 	"mime/multipart"
 	"os"
 	"path"
@@ -852,6 +853,96 @@ func TestPEMPostprocessFilenameSources(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			got, hit := scanName(tt.file, rules, &cfg)
+			if got != tt.want {
+				t.Errorf("scanName() hit = %v (code %d), want %v", got, hit.Code, tt.want)
+			}
+		})
+	}
+}
+
+// gitRotationStreamFile builds the scan.File the same way pkg/git.ParseGitLog does for a
+// commit that rotates a key: git keeps the PEM BEGIN/END delimiters as context lines and
+// only replaces the base64 body.
+func gitRotationStreamFile(path, header, oldBody, newBody string) File {
+	raw := []string{
+		"diff --git a/" + path + " b/" + path,
+		"index 1111111..2222222 100644",
+		"--- a/" + path,
+		"+++ b/" + path,
+		"@@ -1,4 +1,4 @@",
+		" -----BEGIN " + header + "-----",
+		"-" + oldBody,
+		"+" + newBody,
+		" -----END " + header + "-----",
+	}
+	return File{
+		Name:  "buffer",
+		Path:  "0123456789abcdef0123456789abcdef01234567:" + path,
+		Lines: splitTestLines(strings.Join(raw, "\n")),
+	}
+}
+
+func TestPEMPostprocessGitStreamKeyRotation(t *testing.T) {
+	rules := loadRuleConfigs(cfg, "filename", "filename.yaml")
+	tests := []struct {
+		name string
+		file File
+		want bool
+	}{
+		{"rotated private key", gitRotationStreamFile("key.pem", "RSA PRIVATE KEY", "T0xEQ0VBQUFBQUFBQUFBQUFBQUFBQQ==", "TkVXQ0VBQUFBQUFBQUFBQUFBQUFBQQ=="), true},
+		{"rotated public key", gitRotationStreamFile("pub.pem", "PUBLIC KEY", "T0xEQ0VBQUFBQUFBQUFBQUFBQUFBQQ==", "TkVXQ0VBQUFBQUFBQUFBQUFBQUFBQQ=="), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, hit := scanName(tt.file, rules, &cfg)
+			if got != tt.want {
+				t.Errorf("scanName() hit = %v (code %d), want %v", got, hit.Code, tt.want)
+			}
+		})
+	}
+}
+
+// emptyMultipartUploadFile builds the scan.File that pkg/file.MultipartToScanFiles produces
+// for an empty non .jks upload: Path is "buffer", and both Raw and Lines are empty.
+// Clients send the filename base64 encoded, so name can be any absolute path.
+func emptyMultipartUploadFile(name string) File {
+	decoded, err := base64.StdEncoding.DecodeString(name)
+	if err == nil {
+		name = string(decoded)
+	}
+	if !strings.HasPrefix(name, "/") {
+		name = "/" + name
+	}
+	return File{Name: name, Path: "buffer"}
+}
+
+func TestPEMPostprocessEmptyUploadDoesNotReadDisk(t *testing.T) {
+	rules := loadRuleConfigs(cfg, "filename", "filename.yaml")
+	dir := t.TempDir()
+	serverKey := filepath.Join(dir, "server_key.pem")
+	if err := os.WriteFile(serverKey, []byte(testPrivateKeyPEM), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	serverPub := filepath.Join(dir, "server_pub.pem")
+	if err := os.WriteFile(serverPub, []byte(testPublicKeyPEM), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	encode := base64.StdEncoding.EncodeToString
+	tests := []struct {
+		name string
+		file File
+		want bool
+	}{
+		{"empty upload named after server private key", emptyMultipartUploadFile(encode([]byte(serverKey))), false},
+		{"empty upload named after server public key", emptyMultipartUploadFile(encode([]byte(serverPub))), false},
+		{"empty upload named key.pem", emptyMultipartUploadFile("key.pem"), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.file.Raw != nil || len(tt.file.Lines) != 0 {
+				t.Fatalf("expected empty upload to have no Raw and no Lines")
+			}
 			got, hit := scanName(tt.file, rules, &cfg)
 			if got != tt.want {
 				t.Errorf("scanName() hit = %v (code %d), want %v", got, hit.Code, tt.want)
