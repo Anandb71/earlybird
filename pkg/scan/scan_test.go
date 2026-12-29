@@ -950,3 +950,46 @@ func TestPEMPostprocessEmptyUploadDoesNotReadDisk(t *testing.T) {
 		})
 	}
 }
+
+func TestPEMPostprocessSymlinkDoesNotReadTarget(t *testing.T) {
+	rules := loadRuleConfigs(cfg, "filename", "filename.yaml")
+	outside := t.TempDir()
+	hostKey := filepath.Join(outside, "host_key")
+	if err := os.WriteFile(hostKey, []byte(testPrivateKeyPEM), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hostPub := filepath.Join(outside, "host_pub")
+	if err := os.WriteFile(hostPub, []byte(testPublicKeyPEM), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	checkout := t.TempDir()
+	link := func(name, target string) string {
+		p := filepath.Join(checkout, name)
+		if err := os.Symlink(target, p); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	realKey := filepath.Join(checkout, "real_key.pem")
+	if err := os.WriteFile(realKey, []byte(testPrivateKeyPEM), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name string
+		file File
+		want bool
+	}{
+		{"symlink at Path to private key outside the tree", File{Name: "id_rsa", Path: link("id_rsa", hostKey)}, false},
+		{"symlink at Path to public key outside the tree", File{Name: "link.pem", Path: link("link.pem", hostPub)}, false},
+		{"zip style entry whose extracted file at Name is a symlink", File{Name: link("zip_key.pem", hostKey), Path: "keys.zip/zip_key.pem"}, false},
+		{"regular private key file still detected", File{Name: "real_key.pem", Path: realKey}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, hit := scanName(tt.file, rules, &cfg)
+			if got != tt.want {
+				t.Errorf("scanName() hit = %v (code %d), want %v", got, hit.Code, tt.want)
+			}
+		})
+	}
+}

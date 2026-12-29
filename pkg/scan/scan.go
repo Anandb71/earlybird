@@ -549,11 +549,22 @@ func filenameScanContent(file File) []byte {
 		}
 		return buf.Bytes()
 	}
-	if fileBytes, err := os.ReadFile(file.Path); err == nil {
+	if fileBytes, ok := readRegularFile(file.Path); ok {
 		return fileBytes
 	}
-	fileBytes, _ := os.ReadFile(file.Name)
+	fileBytes, _ := readRegularFile(file.Name)
 	return fileBytes
+}
+
+// readRegularFile reads path unless it is a symlink. contentJobWriter skips symlinks
+// with Lstat so a scanned tree cannot make earlybird read files outside it, and the
+// filename postprocessing should not follow them either.
+func readRegularFile(path string) ([]byte, bool) {
+	if info, err := os.Lstat(path); err == nil && info.Mode()&fs.ModeSymlink != 0 {
+		return nil, false
+	}
+	fileBytes, err := os.ReadFile(path)
+	return fileBytes, err == nil
 }
 
 // gitDiffNewContent rebuilds the new side of a file from the lines of its unified diff.
