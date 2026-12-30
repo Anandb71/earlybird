@@ -18,6 +18,7 @@ package scan
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/sha1"
 	"io"
 	"io/fs"
@@ -298,6 +299,11 @@ func scanLine(line Line, fileLines []Line, cfg *cfgReader.EarlybirdConfig) (isHi
 // Take a filename and run through the rules, looking for a hit
 func scanName(file File, rules []Rule, cfg *cfgReader.EarlybirdConfig) (isHit bool, hit Hit) {
 	if file.Path == "buffer" {
+		// An empty upload has no Raw and no Lines. Mark its content as empty so the
+		// postprocessing below does not fall back to reading the uploaded filename from disk.
+		if file.Raw == nil && len(file.Lines) == 0 {
+			file.Raw = []byte{}
+		}
 		file.Path = file.Name
 	}
 	for _, rule := range rules {
@@ -520,6 +526,85 @@ func (hit *Hit) determineSeverity(cfg *cfgReader.EarlybirdConfig, rule *Rule) {
 	hit.SeverityID = rule.Severity
 }
 
+// filenameScanContent returns the content of a file matched by the filename scanner.
+// Raw is only set for some inputs. Multipart uploads and git commit stream input keep
+// the content in Lines instead, and files extracted from zip archives are stored on
+// disk at Name while Path is a virtual path like archive.zip/file.pem.
+func filenameScanContent(file File) []byte {
+	if file.Raw != nil {
+		return file.Raw
+	}
+	if len(file.Lines) > 0 {
+		// Git commit stream input stores the diff, so rebuild the new side of the file
+		// from the added lines and the unchanged context lines. Context matters because
+		// a key rotation keeps the PEM BEGIN/END delimiters as context while only the
+		// base64 body is replaced.
+		if file.Name == "buffer" {
+			return gitDiffNewContent(file.Lines)
+		}
+		var buf bytes.Buffer
+		for _, line := range file.Lines {
+			buf.WriteString(line.LineValue)
+			buf.WriteByte('\n')
+		}
+		return buf.Bytes()
+	}
+	// A symlink at Path is skipped entirely, like contentJobWriter does. Don't fall
+	// back to Name, which could be an unrelated file in the working directory.
+	if info, err := os.Lstat(file.Path); err == nil && info.Mode()&fs.ModeSymlink != 0 {
+		return nil
+	}
+	if fileBytes, ok := readRegularFile(file.Path); ok {
+		return fileBytes
+	}
+	fileBytes, _ := readRegularFile(file.Name)
+	return fileBytes
+}
+
+// readRegularFile reads path unless it is a symlink. contentJobWriter skips symlinks
+// with Lstat so a scanned tree cannot make earlybird read files outside it, and the
+// filename postprocessing should not follow them either.
+func readRegularFile(path string) ([]byte, bool) {
+	if info, err := os.Lstat(path); err == nil && info.Mode()&fs.ModeSymlink != 0 {
+		return nil, false
+	}
+	fileBytes, err := os.ReadFile(path)
+	return fileBytes, err == nil
+}
+
+// gitDiffNewContent rebuilds the new side of a file from the lines of its unified diff.
+// Only lines inside hunks are used: added lines and context lines belong to the new file,
+// removed lines and "\ No newline at end of file" markers do not. Diffs only carry the
+// lines around each change, so the result can be a partial view of the file.
+func gitDiffNewContent(lines []Line) []byte {
+	var buf bytes.Buffer
+	inHunk := false
+	for _, line := range lines {
+		value := line.LineValue
+		if strings.HasPrefix(value, "@@") {
+			inHunk = true
+			continue
+		}
+		if !inHunk {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(value, "+"), strings.HasPrefix(value, " "):
+			buf.WriteString(value[1:])
+			buf.WriteByte('\n')
+		case strings.HasPrefix(value, "-"), strings.HasPrefix(value, "\\"):
+			// Removed line or no newline marker, not part of the new file.
+		case value == "":
+			// An empty context line can lose its leading space.
+			buf.WriteByte('\n')
+		default:
+			// Anything else ends the hunk, for example the header of the next diff.
+			inHunk = false
+		}
+	}
+	return buf.Bytes()
+}
+
 // filePostProcess Check the raw byte content and specific to filename scanner.
 // This is where we want to make decision based on filename but the postprocessing is at content level.
 func (hit *Hit) filePostProcess(cfg *cfgReader.EarlybirdConfig, rule *Rule, file File) (isHit bool) {
@@ -538,12 +623,7 @@ func (hit *Hit) filePostProcess(cfg *cfgReader.EarlybirdConfig, rule *Rule, file
 		isHit = true
 	case rule.Postprocess == "pem":
 		// check and return if the file is a private PEM file
-		fileBytes := file.Raw
-		// Try to read file from path if file.Raw is nil
-		if fileBytes == nil {
-			fileBytes, _ = os.ReadFile(file.Path)
-		}
-		isHit = postprocess.IsPrivatePem(fileBytes)
+		isHit = postprocess.IsPrivatePem(filenameScanContent(file))
 		break
 	default:
 		isHit = true

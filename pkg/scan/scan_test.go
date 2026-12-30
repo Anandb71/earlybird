@@ -17,15 +17,22 @@
 package scan
 
 import (
+	"archive/zip"
 	"bufio"
+	"bytes"
 	"crypto/sha1"
-	cfgReader "github.com/americanexpress/earlybird/v4/pkg/config"
-	"github.com/americanexpress/earlybird/v4/pkg/utils"
+	"encoding/base64"
+	"mime/multipart"
+	"os"
 	"path"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
 	"testing"
+
+	cfgReader "github.com/americanexpress/earlybird/v4/pkg/config"
+	"github.com/americanexpress/earlybird/v4/pkg/utils"
 )
 
 var cfg = cfgReader.EarlybirdConfig{
@@ -283,6 +290,20 @@ func Test_scanLine(t *testing.T) {
 }
 
 func Test_scanName(t *testing.T) {
+	// Create a temporary directory and test PEM file
+	tempDir := t.TempDir()
+	testPEMPath := filepath.Join(tempDir, "findme.pem")
+	
+	// Create a valid private key PEM file for testing
+	privateKeyPEM := `-----BEGIN RSA PRIVATE KEY-----
+MIIEpAIBAAKCAQEA0Z6nK7VqK8hZL3VlqGHD8UqHPVlqQFCPENV/7hqhGpH3OJ/H
+-----END RSA PRIVATE KEY-----`
+	
+	err := os.WriteFile(testPEMPath, []byte(privateKeyPEM), 0644)
+	if err != nil {
+		t.Fatalf("Failed to create test PEM file: %v", err)
+	}
+
 	type args struct {
 		file  File
 		rules []Rule
@@ -299,7 +320,8 @@ func Test_scanName(t *testing.T) {
 				rules: loadRuleConfigs(cfg, "filename", "filename.yaml"),
 				file: File{
 					Name: "findme.pem",
-					Path: "/bad/findme.pem",
+					Path: testPEMPath,
+					Raw:  []byte(privateKeyPEM),
 				},
 			},
 			wantIsHit: true,
@@ -697,5 +719,299 @@ func Test_determineScanFail(t *testing.T) {
 				t.Errorf("determineScanFail() = %t, want %t", got, tt.shouldFailScan)
 			}
 		})
+	}
+}
+
+const testPrivateKeyPEM = `-----BEGIN RSA PRIVATE KEY-----
+MIIEpAIBAAKCAQEA0Z6nK7VqK8hZL3VlqGHD8UqHPVlqQFCPENV/7hqhGpH3OJ/H
+-----END RSA PRIVATE KEY-----
+`
+
+const testPublicKeyPEM = `-----BEGIN PUBLIC KEY-----
+MFwwDQYJKoZIhvcNAQEBBQADSwAwSAJBAKj0F6vJBlnvw3K5nQJ3nQJ3nQJ3nQJ3
+-----END PUBLIC KEY-----
+`
+
+func splitTestLines(content string) []Line {
+	var lines []Line
+	for i, value := range strings.Split(strings.TrimSuffix(content, "\n"), "\n") {
+		lines = append(lines, Line{LineNum: i + 1, LineValue: value})
+	}
+	return lines
+}
+
+// multipartUploadFile builds the scan.File the same way pkg/file.MultipartToScanFiles does
+// for a non .jks upload: Path is "buffer", the content is in Lines, and Raw is nil.
+func multipartUploadFile(t *testing.T, name, content string) File {
+	t.Helper()
+	var buf bytes.Buffer
+	w := multipart.NewWriter(&buf)
+	fw, err := w.CreateFormFile("scan", name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fw.Write([]byte(content)); err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	form, err := multipart.NewReader(&buf, w.Boundary()).ReadForm(1 << 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := form.File["scan"][0].Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	var data bytes.Buffer
+	if _, err := data.ReadFrom(f); err != nil {
+		t.Fatal(err)
+	}
+	return File{Name: "/" + name, Path: "buffer", Lines: splitTestLines(data.String())}
+}
+
+// zipEntryFile extracts a zip the same way pkg/file.GetCompressedFiles does:
+// Name is the extracted file on disk, Path is the virtual archive path, Raw and Lines are empty.
+func zipEntryFile(t *testing.T, entry, content string) File {
+	t.Helper()
+	dir := t.TempDir()
+	zipPath := filepath.Join(dir, "keys.zip")
+	zf, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(zf)
+	wr, err := zw.Create(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wr.Write([]byte(content)); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	zf.Close()
+
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zr.Close()
+	extractDir := t.TempDir()
+	var extracted string
+	for _, zentry := range zr.File {
+		rc, err := zentry.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var data bytes.Buffer
+		if _, err := data.ReadFrom(rc); err != nil {
+			t.Fatal(err)
+		}
+		rc.Close()
+		extracted = filepath.Join(extractDir, zentry.Name)
+		if err := os.MkdirAll(filepath.Dir(extracted), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(extracted, data.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return File{
+		Name: extracted,
+		Path: zipPath + "/" + filepath.Base(entry),
+	}
+}
+
+// gitStreamFile builds the scan.File the same way pkg/git.ParseGitLog does for a new file.
+func gitStreamFile(path, content string) File {
+	raw := []string{"diff --git a/" + path + " b/" + path, "new file mode 100644", "--- /dev/null", "+++ b/" + path, "@@ -0,0 +1,3 @@"}
+	for _, value := range strings.Split(strings.TrimSuffix(content, "\n"), "\n") {
+		raw = append(raw, "+"+value)
+	}
+	return File{
+		Name:  "buffer",
+		Path:  "0123456789abcdef0123456789abcdef01234567:" + path,
+		Lines: splitTestLines(strings.Join(raw, "\n")),
+	}
+}
+
+func TestPEMPostprocessFilenameSources(t *testing.T) {
+	rules := loadRuleConfigs(cfg, "filename", "filename.yaml")
+	tests := []struct {
+		name string
+		file File
+		want bool
+	}{
+		{"multipart upload with private key", multipartUploadFile(t, "upload_key.pem", testPrivateKeyPEM), true},
+		{"multipart upload with public key", multipartUploadFile(t, "upload_pub.pem", testPublicKeyPEM), false},
+		{"zip entry with private key", zipEntryFile(t, "sub/key.pem", testPrivateKeyPEM), true},
+		{"zip entry with public key", zipEntryFile(t, "sub/pub.pem", testPublicKeyPEM), false},
+		{"git stream with private key", gitStreamFile("key.pem", testPrivateKeyPEM), true},
+		{"git stream with public key", gitStreamFile("pub.pem", testPublicKeyPEM), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, hit := scanName(tt.file, rules, &cfg)
+			if got != tt.want {
+				t.Errorf("scanName() hit = %v (code %d), want %v", got, hit.Code, tt.want)
+			}
+		})
+	}
+}
+
+// gitRotationStreamFile builds the scan.File the same way pkg/git.ParseGitLog does for a
+// commit that rotates a key: git keeps the PEM BEGIN/END delimiters as context lines and
+// only replaces the base64 body.
+func gitRotationStreamFile(path, header, oldBody, newBody string) File {
+	raw := []string{
+		"diff --git a/" + path + " b/" + path,
+		"index 1111111..2222222 100644",
+		"--- a/" + path,
+		"+++ b/" + path,
+		"@@ -1,4 +1,4 @@",
+		" -----BEGIN " + header + "-----",
+		"-" + oldBody,
+		"+" + newBody,
+		" -----END " + header + "-----",
+	}
+	return File{
+		Name:  "buffer",
+		Path:  "0123456789abcdef0123456789abcdef01234567:" + path,
+		Lines: splitTestLines(strings.Join(raw, "\n")),
+	}
+}
+
+func TestPEMPostprocessGitStreamKeyRotation(t *testing.T) {
+	rules := loadRuleConfigs(cfg, "filename", "filename.yaml")
+	tests := []struct {
+		name string
+		file File
+		want bool
+	}{
+		{"rotated private key", gitRotationStreamFile("key.pem", "RSA PRIVATE KEY", "T0xEQ0VBQUFBQUFBQUFBQUFBQUFBQQ==", "TkVXQ0VBQUFBQUFBQUFBQUFBQUFBQQ=="), true},
+		{"rotated public key", gitRotationStreamFile("pub.pem", "PUBLIC KEY", "T0xEQ0VBQUFBQUFBQUFBQUFBQUFBQQ==", "TkVXQ0VBQUFBQUFBQUFBQUFBQUFBQQ=="), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, hit := scanName(tt.file, rules, &cfg)
+			if got != tt.want {
+				t.Errorf("scanName() hit = %v (code %d), want %v", got, hit.Code, tt.want)
+			}
+		})
+	}
+}
+
+// emptyMultipartUploadFile builds the scan.File that pkg/file.MultipartToScanFiles produces
+// for an empty non .jks upload: Path is "buffer", and both Raw and Lines are empty.
+// Clients send the filename base64 encoded, so name can be any absolute path.
+func emptyMultipartUploadFile(name string) File {
+	decoded, err := base64.StdEncoding.DecodeString(name)
+	if err == nil {
+		name = string(decoded)
+	}
+	if !strings.HasPrefix(name, "/") {
+		name = "/" + name
+	}
+	return File{Name: name, Path: "buffer"}
+}
+
+func TestPEMPostprocessEmptyUploadDoesNotReadDisk(t *testing.T) {
+	rules := loadRuleConfigs(cfg, "filename", "filename.yaml")
+	dir := t.TempDir()
+	serverKey := filepath.Join(dir, "server_key.pem")
+	if err := os.WriteFile(serverKey, []byte(testPrivateKeyPEM), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	serverPub := filepath.Join(dir, "server_pub.pem")
+	if err := os.WriteFile(serverPub, []byte(testPublicKeyPEM), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	encode := base64.StdEncoding.EncodeToString
+	tests := []struct {
+		name string
+		file File
+		want bool
+	}{
+		{"empty upload named after server private key", emptyMultipartUploadFile(encode([]byte(serverKey))), false},
+		{"empty upload named after server public key", emptyMultipartUploadFile(encode([]byte(serverPub))), false},
+		{"empty upload named key.pem", emptyMultipartUploadFile("key.pem"), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.file.Raw != nil || len(tt.file.Lines) != 0 {
+				t.Fatalf("expected empty upload to have no Raw and no Lines")
+			}
+			got, hit := scanName(tt.file, rules, &cfg)
+			if got != tt.want {
+				t.Errorf("scanName() hit = %v (code %d), want %v", got, hit.Code, tt.want)
+			}
+		})
+	}
+}
+
+func TestPEMPostprocessSymlinkDoesNotReadTarget(t *testing.T) {
+	rules := loadRuleConfigs(cfg, "filename", "filename.yaml")
+	outside := t.TempDir()
+	hostKey := filepath.Join(outside, "host_key")
+	if err := os.WriteFile(hostKey, []byte(testPrivateKeyPEM), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hostPub := filepath.Join(outside, "host_pub")
+	if err := os.WriteFile(hostPub, []byte(testPublicKeyPEM), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	checkout := t.TempDir()
+	link := func(name, target string) string {
+		p := filepath.Join(checkout, name)
+		if err := os.Symlink(target, p); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	realKey := filepath.Join(checkout, "real_key.pem")
+	if err := os.WriteFile(realKey, []byte(testPrivateKeyPEM), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name string
+		file File
+		want bool
+	}{
+		{"symlink at Path to private key outside the tree", File{Name: "id_rsa", Path: link("id_rsa", hostKey)}, false},
+		{"symlink at Path to public key outside the tree", File{Name: "link.pem", Path: link("link.pem", hostPub)}, false},
+		{"zip style entry whose extracted file at Name is a symlink", File{Name: link("zip_key.pem", hostKey), Path: "keys.zip/zip_key.pem"}, false},
+		{"regular private key file still detected", File{Name: "real_key.pem", Path: realKey}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, hit := scanName(tt.file, rules, &cfg)
+			if got != tt.want {
+				t.Errorf("scanName() hit = %v (code %d), want %v", got, hit.Code, tt.want)
+			}
+		})
+	}
+}
+
+func TestPEMPostprocessSymlinkPathDoesNotFallBackToName(t *testing.T) {
+	cwd := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cwd, "id_rsa"), []byte(testPrivateKeyPEM), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(t.TempDir(), "public_key")
+	if err := os.WriteFile(target, []byte(testPublicKeyPEM), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "id_rsa")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	rules := loadRuleConfigs(cfg, "filename", "filename.yaml")
+
+	t.Chdir(cwd)
+	got, hit := scanName(File{Name: "id_rsa", Path: link}, rules, &cfg)
+	if got {
+		t.Errorf("scanName() hit = %v (code %d), want false: a symlink at Path must not fall back to Name", got, hit.Code)
 	}
 }
