@@ -993,3 +993,25 @@ func TestPEMPostprocessSymlinkDoesNotReadTarget(t *testing.T) {
 		})
 	}
 }
+
+func TestPEMPostprocessSymlinkPathDoesNotFallBackToName(t *testing.T) {
+	cwd := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cwd, "id_rsa"), []byte(testPrivateKeyPEM), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(t.TempDir(), "public_key")
+	if err := os.WriteFile(target, []byte(testPublicKeyPEM), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "id_rsa")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	rules := loadRuleConfigs(cfg, "filename", "filename.yaml")
+
+	t.Chdir(cwd)
+	got, hit := scanName(File{Name: "id_rsa", Path: link}, rules, &cfg)
+	if got {
+		t.Errorf("scanName() hit = %v (code %d), want false: a symlink at Path must not fall back to Name", got, hit.Code)
+	}
+}

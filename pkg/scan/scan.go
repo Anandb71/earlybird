@@ -549,6 +549,11 @@ func filenameScanContent(file File) []byte {
 		}
 		return buf.Bytes()
 	}
+	// A symlink at Path is skipped entirely, like contentJobWriter does. Don't fall
+	// back to Name, which could be an unrelated file in the working directory.
+	if info, err := os.Lstat(file.Path); err == nil && info.Mode()&fs.ModeSymlink != 0 {
+		return nil
+	}
 	if fileBytes, ok := readRegularFile(file.Path); ok {
 		return fileBytes
 	}
